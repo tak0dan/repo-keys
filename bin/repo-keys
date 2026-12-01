@@ -1,0 +1,1019 @@
+#!/usr/bin/env python3
+"""repo-keys: safe signing-key rotation for a custom pacman repository.
+
+Trust rule: a key is trusted only if its full fingerprint is in a local pins
+file, or a key statement signed by an already trusted key introduces it.
+Nothing downloaded is trusted by itself.
+"""
+import argparse
+import configparser
+import contextlib
+import datetime as dt
+import fcntl
+import hashlib
+import http.client
+import json
+import os
+import re
+import shutil
+import signal
+import ssl
+import subprocess
+import sys
+import tempfile
+import threading
+import time
+import urllib.error
+import urllib.request
+
+EXIT_OK, EXIT_INTERNAL, EXIT_USAGE = 0, 1, 2
+EXIT_OFFLINE, EXIT_REJECTED, EXIT_BAD_DB, EXIT_APPLY, EXIT_CONFIG, EXIT_NEEDS_REPAIR = 3, 4, 5, 6, 7, 8
+
+DEFAULT_CONFIG = "/etc/repo-keys.conf"
+FPR_RE = re.compile(r"[0-9A-F]{40}")
+NAME_RE = re.compile(r"[A-Za-z0-9][A-Za-z0-9_.-]{0,63}")
+TIME_FMT = "%Y-%m-%dT%H:%M:%SZ"
+STATEMENT_TYPE = "repo-keys-statement"
+STATEMENT_FIELDS = {"type", "format", "repository", "serial", "issued", "expires", "valid", "revoked"}
+MAX_SERIAL = 2 ** 53
+MAX_CHAIN = 500
+
+LIMIT_KEYRING = 1 << 20
+LIMIT_TEXT = 64 << 10
+LIMIT_SIG = 16 << 10
+LIMIT_DB = 64 << 20
+
+
+class Fail(Exception):
+    code = EXIT_INTERNAL
+
+
+class Offline(Fail):
+    code = EXIT_OFFLINE
+
+
+class NotFound(Offline):
+    pass
+
+
+class Rejected(Fail):
+    code = EXIT_REJECTED
+
+
+class BadDb(Fail):
+    code = EXIT_BAD_DB
+
+
+class ApplyError(Fail):
+    code = EXIT_APPLY
+
+
+class ConfigError(Fail):
+    code = EXIT_CONFIG
+
+
+def log(msg):
+    print(f"repo-keys: {msg}", file=sys.stderr, flush=True)
+
+
+def atomic_write(path, data, mode=0o644):
+    directory = os.path.dirname(os.path.abspath(path))
+    fd, tmp = tempfile.mkstemp(dir=directory, prefix=".repo-keys-")
+    try:
+        with os.fdopen(fd, "wb") as fh:
+            os.fchmod(fh.fileno(), mode)
+            fh.write(data)
+            fh.flush()
+            os.fsync(fh.fileno())
+        os.replace(tmp, path)
+    except BaseException:
+        with contextlib.suppress(OSError):
+            os.unlink(tmp)
+        raise
+    dfd = os.open(directory, os.O_RDONLY)
+    try:
+        os.fsync(dfd)
+    finally:
+        os.close(dfd)
+
+
+def read_optional(path):
+    try:
+        with open(path, "rb") as fh:
+            return fh.read()
+    except FileNotFoundError:
+        return None
+
+
+# --------------------------------------------------------------------------
+# Downloading
+# --------------------------------------------------------------------------
+
+class _HttpsOnlyRedirect(urllib.request.HTTPRedirectHandler):
+    def redirect_request(self, req, fp, code, msg, headers, newurl):
+        if not newurl.lower().startswith("https://"):
+            raise urllib.error.URLError("refusing redirect to a non-HTTPS URL")
+        return super().redirect_request(req, fp, code, msg, headers, newurl)
+
+
+class Fetcher:
+    def __init__(self, base, allow_file=False, timeout=20, deadline=120):
+        scheme = base.split(":", 1)[0].lower()
+        ok = base.lower().startswith("https://") or (allow_file and base.lower().startswith("file://"))
+        if not ok:
+            raise ConfigError(f"base URL must use https (got scheme '{scheme}')")
+        self.base = base.rstrip("/")
+        self.timeout, self.deadline = timeout, deadline
+        self.opener = urllib.request.build_opener(
+            _HttpsOnlyRedirect(), urllib.request.HTTPSHandler(context=ssl.create_default_context()))
+
+    @contextlib.contextmanager
+    def _hard_deadline(self):
+        # Socket timeouts are per read; the alarm also bounds slowly dripped headers.
+        if threading.current_thread() is not threading.main_thread():
+            yield
+            return
+
+        def expired(*_):
+            raise TimeoutError("download deadline exceeded")
+
+        old = signal.signal(signal.SIGALRM, expired)
+        signal.setitimer(signal.ITIMER_REAL, self.deadline)
+        try:
+            yield
+        finally:
+            signal.setitimer(signal.ITIMER_REAL, 0)
+            signal.signal(signal.SIGALRM, old)
+
+    def get(self, rel, limit):
+        url = f"{self.base}/{rel}"
+        start = time.monotonic()
+        chunks, size = [], 0
+        try:
+            with self._hard_deadline(), self.opener.open(url, timeout=self.timeout) as resp:
+                while True:
+                    chunk = resp.read1(65536) if hasattr(resp, "read1") else resp.read(65536)
+                    if not chunk:
+                        break
+                    size += len(chunk)
+                    if size > limit:
+                        raise Offline(f"{rel}: larger than the limit of {limit} bytes")
+                    if time.monotonic() - start > self.deadline:
+                        raise TimeoutError("download deadline exceeded")
+                    chunks.append(chunk)
+        except urllib.error.HTTPError as exc:
+            if exc.code in (404, 410):
+                raise NotFound(f"{rel}: not found on server") from None
+            raise Offline(f"{rel}: HTTP error {exc.code}") from None
+        except urllib.error.URLError as exc:
+            if isinstance(exc.reason, FileNotFoundError):
+                raise NotFound(f"{rel}: not found") from None
+            raise Offline(f"{rel}: {exc.reason}") from None
+        except (OSError, http.client.HTTPException, ValueError) as exc:
+            raise Offline(f"{rel}: {exc}") from None
+        return b"".join(chunks)
+
+
+# --------------------------------------------------------------------------
+# GnuPG
+# --------------------------------------------------------------------------
+
+def run(cmd, data=None, capture=True, timeout=300):
+    env = dict(os.environ, LC_ALL="C")
+    env.pop("GPG_AGENT_INFO", None)
+    try:
+        return subprocess.run(cmd, input=data, env=env, timeout=timeout,
+                              stdout=subprocess.PIPE if capture else None,
+                              stderr=subprocess.PIPE if capture else None,
+                              stdin=subprocess.DEVNULL if (data is None and capture) else None)
+    except (OSError, subprocess.TimeoutExpired) as exc:
+        raise ApplyError(f"cannot run {cmd[0]}: {exc}") from None
+
+
+def parse_keys(colons):
+    """{primary fingerprint: {'validity': c, 'disabled': bool}} from --with-colons."""
+    keys, pending = {}, None
+    for line in colons.decode("utf-8", "replace").split("\n"):
+        f = line.split(":")
+        if f[0] == "pub":
+            pending = {"validity": f[1], "disabled": len(f) > 11 and "D" in f[11]}
+        elif f[0] == "fpr" and pending is not None:
+            keys[f[9]] = pending
+            pending = None
+        elif f[0] in ("sub", "sec", "ssb"):
+            pending = None
+    return keys
+
+
+def usable(info):
+    return info["validity"] not in ("e", "r", "i")
+
+
+class TempHome:
+    """A throw-away GNUPGHOME holding public keys only."""
+
+    def __init__(self, gpg):
+        self.gpg = gpg
+
+    def __enter__(self):
+        self.path = tempfile.mkdtemp(prefix="rk-")
+        return self
+
+    def __exit__(self, *exc):
+        shutil.rmtree(self.path, ignore_errors=True)
+
+    def cmd(self, *args):
+        return [self.gpg, "--no-options", "--homedir", self.path, "--batch", "--no-tty", "--no-autostart",
+                "--disable-dirmngr", "--no-auto-key-retrieve", "--no-auto-key-locate",
+                "--no-auto-check-trustdb", "--trust-model", "always", *args]
+
+    def import_data(self, data):
+        if data:
+            run(self.cmd("--import"), data=data)  # partial failures are judged by the listing
+
+    def keys(self):
+        return parse_keys(run(self.cmd("--with-colons", "--fingerprint", "--list-keys")).stdout)
+
+    def export(self, fprs):
+        if not fprs:  # `gpg --export` without arguments would export everything
+            return b""
+        return run(self.cmd("--export", *sorted(fprs))).stdout
+
+
+def clean_export(gpg, pool, fprs):
+    """Export exactly the primary keys in fprs; return (blob, listing)."""
+    blob = pool.export(fprs)
+    with TempHome(gpg) as check:
+        check.import_data(blob)
+        listing = check.keys()
+    if set(listing) - set(fprs):
+        raise Rejected("keyring is ambiguous: exporting trusted keys also yields untrusted keys")
+    return blob, listing
+
+
+def parse_status(output):
+    """Split --status-fd output into per-signature blocks. Returns (blocks, fatal)."""
+    blocks, fatal, cur = [], None, None
+    # Split on "\n" only: splitlines() also breaks on U+2028 etc. inside user IDs.
+    for line in output.decode("utf-8", "replace").split("\n"):
+        if not line.startswith("[GNUPG:] "):
+            continue
+        word, *args = line[9:].split(" ")
+        if word == "NEWSIG":
+            cur = {"words": set(), "primary": None, "ok_algo": False, "trust": None}
+            blocks.append(cur)
+            continue
+        if word in ("BADSIG", "PLAINTEXT", "NODATA", "UNEXPECTED"):
+            fatal = word
+        if cur is None:
+            continue
+        cur["words"].add(word)
+        if word == "VALIDSIG" and len(args) >= 10:
+            cur["primary"] = args[9]
+            # detached binary-document signature, and no MD5/SHA1/RIPEMD160
+            cur["ok_algo"] = args[8] == "00" and args[7] not in ("1", "2", "3")
+        elif word.startswith("TRUST_"):
+            cur["trust"] = word
+    return blocks, fatal
+
+
+BAD_WORDS = {"BADSIG", "ERRSIG", "EXPSIG", "EXPKEYSIG", "REVKEYSIG", "KEYREVOKED"}
+
+
+def block_good(block, allowed):
+    return ("GOODSIG" in block["words"] and "VALIDSIG" in block["words"]
+            and not block["words"] & BAD_WORDS and block["ok_algo"]
+            and block["primary"] in allowed)
+
+
+@contextlib.contextmanager
+def temp_files(*contents):
+    with tempfile.TemporaryDirectory(prefix="rk-f-") as directory:
+        paths = []
+        for i, data in enumerate(contents):
+            paths.append(os.path.join(directory, f"f{i}"))
+            with open(paths[-1], "wb") as fh:
+                fh.write(data)
+        yield paths
+
+
+def verify_with(gpg, pool, allowed, data, sig):
+    """Verify a detached signature in a home that holds only the allowed keys."""
+    blob, _ = clean_export(gpg, pool, allowed)
+    with TempHome(gpg) as home, temp_files(data, sig) as (data_path, sig_path):
+        home.import_data(blob)
+        proc = run(home.cmd("--status-fd", "1", "--verify", "--", sig_path, data_path))
+    return parse_status(proc.stdout)
+
+
+def trusted_signers(gpg, pool, allowed, data, sig):
+    """Trusted primaries with a good signature. Raises on a damaged signature."""
+    blocks, fatal = verify_with(gpg, pool, allowed, data, sig)
+    if fatal:
+        raise Rejected(f"bad signature on key statement ({fatal}): data or signature was altered")
+    return {b["primary"] for b in blocks if block_good(b, allowed)}
+
+
+def all_signatures_trusted(blocks, fatal, allowed):
+    # pacman rejects a database if any of its signatures fails, so require all of them.
+    return not fatal and bool(blocks) and all(block_good(b, allowed) for b in blocks)
+
+
+class PacmanKeyring:
+    def __init__(self, gpg, pacman_key, gpgdir):
+        self.gpg, self.pacman_key, self.dir = gpg, pacman_key, gpgdir
+
+    def _gpg(self, *args):
+        return [self.gpg, "--homedir", self.dir, "--no-permission-warning", "--batch", "--no-tty",
+                "--no-auto-key-retrieve", "--disable-dirmngr", "--no-auto-check-trustdb", *args]
+
+    def _read(self, *args):
+        return run(self._gpg("--lock-never", "--no-random-seed-file", *args))
+
+    def keys(self):
+        if not os.path.isdir(self.dir):
+            raise ApplyError(f"pacman keyring directory {self.dir} does not exist (run pacman-key --init)")
+        proc = self._read("--with-colons", "--fingerprint", "--list-keys")
+        if proc.returncode != 0:
+            raise ApplyError(f"cannot read the pacman keyring: {proc.stderr.decode(errors='replace').strip()}")
+        return parse_keys(proc.stdout)
+
+    def export(self, fprs):
+        if not fprs or not os.path.isdir(self.dir):
+            return b""
+        return self._read("--export", *sorted(fprs)).stdout
+
+    def is_lsigned(self, fpr, keys):
+        """A good, unrevoked local certification by an ultimately trusted (master) key."""
+        masters = {f for f, k in keys.items() if k["validity"] == "u"} - {fpr}
+        out = self._read("--with-colons", "--check-signatures", fpr).stdout.decode("utf-8", "replace")
+        signed, revoked, section, primary = set(), set(), None, None
+        for line in out.split("\n"):
+            f = line.split(":")
+            if f[0] == "pub":
+                section, primary = "pub", None
+            elif f[0] == "fpr" and section == "pub" and primary is None:
+                primary = f[9]
+            elif f[0] in ("uid", "sub"):
+                section = f[0]
+            elif f[0] in ("sig", "rev") and primary == fpr and section == "uid" and len(f) > 12 and f[1] == "!":
+                if f[0] == "rev":
+                    revoked.add(f[12])
+                elif f[10].endswith("l"):
+                    signed.add(f[12])
+        return bool((signed - revoked) & masters)
+
+    def _pacman_key(self, *args):
+        proc = run([self.pacman_key, "--gpgdir", self.dir, *args])
+        if proc.returncode != 0:
+            raise ApplyError(f"pacman-key {args[0]} failed: {proc.stderr.decode(errors='replace').strip()}")
+
+    def add(self, blob):
+        with temp_files(blob) as (path,):
+            self._pacman_key("--add", path)
+
+    def lsign(self, fpr):
+        self._pacman_key("--lsign-key", fpr)
+
+    def updatedb(self):
+        self._pacman_key("--updatedb")
+
+    def set_enabled(self, fpr, enabled):
+        # Same method pacman-key --populate uses to disable revoked keys.
+        verb = "enable" if enabled else "disable"
+        run(self._gpg("--command-fd", "0", "--quiet", "--edit-key", fpr), data=f"{verb}\nquit\n".encode())
+        info = self.keys().get(fpr)
+        if info is None or info["disabled"] == enabled:
+            raise ApplyError(f"could not {verb} key {fpr} in the pacman keyring")
+
+    def verify(self, data, sig, allowed):
+        with temp_files(data, sig) as (data_path, sig_path):
+            proc = run(self._gpg("--status-fd", "1", "--verify", "--", sig_path, data_path))
+        blocks, fatal = parse_status(proc.stdout)
+        return all_signatures_trusted(blocks, fatal, allowed) and all(
+            b["trust"] in ("TRUST_FULLY", "TRUST_ULTIMATE") for b in blocks)
+
+    @contextlib.contextmanager
+    def transaction(self):
+        """Restore the keyring files if anything inside the block fails."""
+        if os.path.exists(os.path.join(self.dir, "public-keys.d")):
+            raise ApplyError("keyboxd-based pacman keyrings are not supported")
+        names = ("pubring.gpg", "pubring.kbx", "trustdb.gpg")
+        backup = tempfile.mkdtemp(prefix="rk-backup-")
+        try:
+            existed = []
+            for name in names:
+                path = os.path.join(self.dir, name)
+                if os.path.exists(path):
+                    shutil.copy2(path, os.path.join(backup, name))
+                    existed.append(name)
+        except OSError as exc:
+            shutil.rmtree(backup, ignore_errors=True)
+            raise ApplyError(f"cannot back up the pacman keyring: {exc}") from None
+        try:
+            yield
+        except BaseException:
+            try:
+                for name in names:
+                    path = os.path.join(self.dir, name)
+                    if name in existed:
+                        saved = os.path.join(backup, name)
+                        with open(saved, "rb") as fh:
+                            atomic_write(path, fh.read(), os.stat(saved).st_mode & 0o7777)
+                    elif os.path.exists(path):
+                        os.unlink(path)
+            except OSError as exc:
+                raise ApplyError(f"ROLLBACK FAILED ({exc}); keyring backup kept in {backup}") from None
+            shutil.rmtree(backup, ignore_errors=True)
+            raise
+        shutil.rmtree(backup, ignore_errors=True)
+
+
+# --------------------------------------------------------------------------
+# Pins, statements, trust state
+# --------------------------------------------------------------------------
+
+def read_pins(paths):
+    pins, min_serial = set(), 0
+    for path in paths:
+        try:
+            raw = read_optional(path)
+        except OSError as exc:
+            raise ConfigError(f"cannot read pins file {path}: {exc}") from None
+        if raw is None:
+            continue
+        for number, line in enumerate(raw.decode("utf-8", "replace").splitlines(), 1):
+            line = line.strip()
+            if not line or line.startswith("#"):
+                continue
+            floor = re.fullmatch(r"min-serial ([0-9]{1,15})", line)
+            if floor:
+                min_serial = max(min_serial, int(floor.group(1)))
+                continue
+            fpr = re.sub(r":[0-9]+:$", "", line).upper()
+            if not FPR_RE.fullmatch(fpr):
+                raise ConfigError(f"{path}:{number}: not a full 40-hex fingerprint")
+            pins.add(fpr)
+    return pins, min_serial
+
+
+def _no_duplicates(pairs):
+    result = dict(pairs)
+    if len(result) != len(pairs):
+        raise ValueError("duplicate JSON key")
+    return result
+
+
+def _parse_time(value):
+    if not isinstance(value, str):
+        raise ValueError("time must be a string")
+    return dt.datetime.strptime(value, TIME_FMT).replace(tzinfo=dt.timezone.utc)
+
+
+def parse_statement(raw, repository):
+    try:
+        st = json.loads(raw.decode("utf-8"), object_pairs_hook=_no_duplicates)
+        if not isinstance(st, dict) or set(st) != STATEMENT_FIELDS:
+            raise ValueError("wrong set of fields")
+        if st["type"] != STATEMENT_TYPE or type(st["format"]) is not int or st["format"] != 1:
+            raise ValueError("unsupported type or format version")
+        if type(st["serial"]) is not int or not 1 <= st["serial"] <= MAX_SERIAL:
+            raise ValueError("invalid serial")
+        _parse_time(st["issued"])
+        if st["expires"] is not None:
+            _parse_time(st["expires"])
+        for field, maximum in (("valid", 64), ("revoked", 1024)):
+            items = st[field]
+            if (not isinstance(items, list) or len(items) > maximum
+                    or not all(isinstance(i, str) and FPR_RE.fullmatch(i) for i in items)
+                    or len(set(items)) != len(items)):
+                raise ValueError(f"'{field}' must be a list of unique 40-hex upper-case fingerprints")
+        if not st["valid"]:
+            raise ValueError("no valid key left (a statement must not revoke every key)")
+        if set(st["valid"]) & set(st["revoked"]):
+            raise ValueError("a key is both valid and revoked")
+    except (ValueError, RecursionError) as exc:
+        raise Rejected(f"invalid key statement: {exc}") from None
+    if st["repository"] != repository:
+        raise Rejected("key statement is for a different repository")
+    return st
+
+
+def is_expired(st, now=None):
+    now = now or dt.datetime.now(dt.timezone.utc)
+    return st["expires"] is not None and _parse_time(st["expires"]) <= now
+
+
+SET_FIELDS = ("valid", "revoked", "listed", "managed")
+
+
+def empty_state():
+    return {"serial": 0, "sha256": None, **{k: set() for k in SET_FIELDS}}
+
+
+def load_state(path, repository):
+    try:
+        raw = read_optional(path)
+        if raw is None:
+            return empty_state()
+        doc = json.loads(raw)
+        if doc["format"] != 1 or doc["repository"] != repository or type(doc["serial"]) is not int:
+            raise ValueError("wrong format or repository")
+        state = {"serial": doc["serial"], "sha256": doc["sha256"]}
+        for key in SET_FIELDS:
+            if not all(FPR_RE.fullmatch(f) for f in doc[key]):
+                raise ValueError(f"bad fingerprint in {key}")
+            state[key] = set(doc[key])
+        return state
+    except (OSError, ValueError, KeyError, TypeError) as exc:
+        # Never fall back to the pins: that would forget revocations.
+        raise ConfigError(f"trust state {path} is unreadable or damaged: {exc}") from None
+
+
+def dump_state(state, repository, pins):
+    doc = {"format": 1, "repository": repository, "serial": state["serial"], "sha256": state["sha256"],
+           **{k: sorted(state[k]) for k in SET_FIELDS},
+           "trusted": sorted(trust_of(state, pins))}  # informational: the effective pins
+    return (json.dumps(doc, indent=2, sort_keys=True) + "\n").encode()
+
+
+def trust_of(state, pins):
+    """Effective trusted keys: statement keys, plus pins no statement ever covered."""
+    base = pins if state["serial"] == 0 else state["valid"] | (pins - state["listed"])
+    return set(base) - state["revoked"]
+
+
+def apply_statement(state, pins, st, raw, signers):
+    """Return the state after accepting st, which `signers` (trusted now) signed."""
+    if not signers - set(st["revoked"]):
+        raise Rejected("statement is only signed by keys that it revokes itself")
+    if set(st["valid"]) & state["revoked"]:
+        raise Rejected("statement tries to make a revoked key valid again")
+    new = {
+        "serial": st["serial"],
+        "sha256": hashlib.sha256(raw).hexdigest(),
+        "valid": set(st["valid"]),
+        "revoked": state["revoked"] | set(st["revoked"]),
+        "listed": state["listed"] | set(st["valid"]) | signers,
+        "managed": state["managed"] | trust_of(state, pins) | set(st["valid"]),
+    }
+    if not trust_of(new, pins):
+        raise Rejected("statement would leave no trusted key")
+    return new
+
+
+def evaluate_statement(cfg, fetcher, pool, state, pins, min_serial):
+    """Return the new state according to the published statement (possibly unchanged)."""
+    try:
+        raw = fetcher.get(f"{cfg.name}-keys.json", LIMIT_TEXT)
+    except NotFound:
+        if state["serial"]:
+            log("warning: the server no longer publishes a key statement; keeping current trust")
+        return state
+    sig = fetcher.get(f"{cfg.name}-keys.json.sig", LIMIT_SIG)
+    latest = parse_statement(raw, cfg.name)
+
+    if state["serial"] and hashlib.sha256(raw).hexdigest() == state["sha256"]:
+        if is_expired(latest):
+            log("warning: the current key statement has expired; the publisher should issue a new one")
+        return state
+    if latest["serial"] < state["serial"]:
+        raise Rejected(f"rollback: statement serial {latest['serial']} is older than {state['serial']}")
+    if latest["serial"] == state["serial"]:
+        raise Rejected(f"replay/fork: a different statement with the same serial {state['serial']}")
+    if latest["serial"] < min_serial:
+        raise Rejected(f"statement serial {latest['serial']} is below the pinned minimum {min_serial}")
+    if is_expired(latest):
+        raise Rejected(f"statement expired on {latest['expires']}")
+
+    current, number, steps = state, state["serial"] + 1, 0
+    while True:
+        signers = trusted_signers(cfg.gpg, pool, trust_of(current, pins), raw, sig)
+        if signers:
+            return apply_statement(current, pins, latest, raw, signers)
+        # Not signed by a key trusted yet: follow one step of the published history.
+        while True:
+            if number >= latest["serial"] or steps >= MAX_CHAIN:
+                raise Rejected("statement is not signed by a trusted, unexpired, unrevoked key "
+                               "and the published history does not lead to one")
+            steps += 1
+            try:
+                step_raw = fetcher.get(f"{cfg.name}-keys/{number}.json", LIMIT_TEXT)
+                step_sig = fetcher.get(f"{cfg.name}-keys/{number}.json.sig", LIMIT_SIG)
+                break
+            except NotFound:
+                number += 1
+        step = parse_statement(step_raw, cfg.name)
+        if step["serial"] != number:
+            raise Rejected(f"history file {number} contains serial {step['serial']}")
+        # Expiry is only enforced on the latest statement: old steps may have lapsed.
+        step_signers = trusted_signers(cfg.gpg, pool, trust_of(current, pins), step_raw, step_sig)
+        if not step_signers:
+            raise Rejected(f"key history is broken at serial {number}: not signed by a trusted key")
+        current = apply_statement(current, pins, step, step_raw, step_signers)
+        number += 1
+
+
+# --------------------------------------------------------------------------
+# sync / status
+# --------------------------------------------------------------------------
+
+class Client:
+    def __init__(self, cfg):
+        self.cfg = cfg
+        self.dir = os.path.join(cfg.state_dir, cfg.name)
+        self.state_path = os.path.join(self.dir, "state.json")
+        self.cache_path = os.path.join(self.dir, "keys.gpg")
+        self.keyring = PacmanKeyring(cfg.gpg, cfg.pacman_key, cfg.pacman_gpgdir)
+
+    def load(self):
+        pins, min_serial = read_pins(self.cfg.pins)
+        state = load_state(self.state_path, self.cfg.name)
+        if not trust_of(state, pins):
+            raise ConfigError("no trusted key at all: check the pins files " + " ".join(self.cfg.pins))
+        return pins, min_serial, state
+
+    def disable_targets(self, state, pins):
+        """Keys this repository has controlled that must not be accepted any more."""
+        populate = set()
+        if self.cfg.populate_trusted:
+            with contextlib.suppress(ConfigError):
+                populate, _ = read_pins([self.cfg.populate_trusted])
+        ours = state["managed"] | pins | populate
+        # Pins that no statement ever covered stay trusted, so they never end up here.
+        return (state["managed"] | (state["revoked"] & ours)) - trust_of(state, pins)
+
+    def local_keys(self, pool, wanted):
+        """Public key material already on this machine (never trusted by itself)."""
+        pool.import_data(read_optional(self.cache_path))
+        if self.cfg.populate_trusted and self.cfg.populate_trusted.endswith("-trusted"):
+            pool.import_data(read_optional(self.cfg.populate_trusted[:-len("-trusted")] + ".gpg"))
+        pool.import_data(self.keyring.export(wanted))
+
+    def converge(self, pool, old_state, new_state, pins, database=None):
+        """Make pacman's keyring and the state file match new_state, or change nothing."""
+        trusted = trust_of(new_state, pins)
+        new_state = dict(new_state, managed=new_state["managed"] | trusted)
+        blob, _ = clean_export(self.cfg.gpg, pool, trusted)
+        with self.keyring.transaction():
+            if blob:
+                self.keyring.add(blob)
+            keys = self.keyring.keys()
+            changed = False
+            for fpr in sorted(trusted):
+                if fpr not in keys:
+                    log(f"warning: no public key available for trusted key {fpr}")
+                    continue
+                if not usable(keys[fpr]):
+                    log(f"warning: trusted key {fpr} is expired or revoked; not signing it")
+                    continue
+                if keys[fpr]["disabled"]:
+                    self.keyring.set_enabled(fpr, True)
+                    changed = True
+                if not self.keyring.is_lsigned(fpr, keys):
+                    self.keyring.lsign(fpr)
+                    if not self.keyring.is_lsigned(fpr, self.keyring.keys()):
+                        raise ApplyError(f"key {fpr} is still not locally signed after pacman-key --lsign-key")
+                    log(f"locally signed {fpr}")
+            for fpr in sorted(self.disable_targets(new_state, pins)):
+                if fpr in keys and keys[fpr]["validity"] != "u" and not keys[fpr]["disabled"]:
+                    self.keyring.set_enabled(fpr, False)
+                    changed = True
+                    log(f"disabled {fpr}")
+            if changed:
+                self.keyring.updatedb()
+            if database and not self.keyring.verify(database[0], database[1], trusted):
+                raise BadDb("pacman's keyring does not accept the database signature after the update")
+            # Commit point. The state file is written last, in one atomic replace.
+            try:
+                encoded = dump_state(new_state, self.cfg.name, pins)
+                if read_optional(self.state_path) != encoded:
+                    atomic_write(self.state_path, encoded)
+                    if new_state["serial"] != old_state["serial"]:
+                        log(f"accepted key statement serial {new_state['serial']}")
+            except OSError as exc:
+                raise ApplyError(f"cannot write the trust state: {exc}") from None
+        # Public keys only, never a source of trust: written after the commit, best effort.
+        try:
+            if blob and read_optional(self.cache_path) != blob:
+                atomic_write(self.cache_path, blob)
+        except OSError as exc:
+            log(f"warning: cannot update the public key cache: {exc}")
+
+    def update(self, pool, state, pins, min_serial):
+        """Download, decide, check the database, then apply."""
+        cfg = self.cfg
+        fetcher = Fetcher(cfg.url, cfg.allow_file, cfg.timeout, cfg.deadline)
+        pool.import_data(fetcher.get(f"{cfg.name}.gpg", LIMIT_KEYRING))
+        try:
+            advertised = fetcher.get(f"{cfg.name}-trusted", LIMIT_TEXT)
+        except NotFound:
+            advertised = b""
+        new_state = evaluate_statement(cfg, fetcher, pool, state, pins, min_serial)
+        trusted = trust_of(new_state, pins)
+        for line in advertised.decode("utf-8", "replace").splitlines():
+            fpr = line.split(":")[0].strip()
+            if FPR_RE.fullmatch(fpr) and fpr not in trusted:
+                log(f"warning: server lists {fpr} as trusted but nothing authorises it; ignored")
+        database = (fetcher.get(f"{cfg.name}.db", LIMIT_DB), fetcher.get(f"{cfg.name}.db.sig", LIMIT_SIG))
+        blocks, fatal = verify_with(cfg.gpg, pool, trusted, *database)
+        if not all_signatures_trusted(blocks, fatal, trusted):
+            seen = sorted(set().union(*(b["words"] for b in blocks)) & (BAD_WORDS | {"NO_PUBKEY"}))
+            raise BadDb(f"{cfg.name}.db.sig is not a good signature by a trusted key "
+                        f"({fatal or ' '.join(seen) or 'no usable signature'}); previous trust kept")
+        self.converge(pool, state, new_state, pins, database)
+
+    def sync(self):
+        try:
+            os.makedirs(self.dir, mode=0o755, exist_ok=True)
+            lock = open(os.path.join(self.dir, "lock"), "a")
+        except OSError as exc:
+            raise ApplyError(f"cannot use state directory {self.dir}: {exc} (run as root)") from None
+        with lock:
+            try:
+                fcntl.flock(lock, fcntl.LOCK_EX | fcntl.LOCK_NB)
+            except OSError:
+                raise ApplyError("another repo-keys sync is running") from None
+            pins, min_serial, state = self.load()
+            with TempHome(self.cfg.gpg) as pool:
+                self.local_keys(pool, trust_of(state, pins))
+                try:
+                    self.update(pool, state, pins, min_serial)
+                except Fail as failure:
+                    if isinstance(failure, ConfigError):
+                        raise
+                    log(f"error: {failure}")
+                    # Repair what the *previous* trust requires; this never widens trust.
+                    try:
+                        try:
+                            self.converge(pool, state, state, pins)
+                        except Rejected:  # the download poisoned the pool: use local keys only
+                            with TempHome(self.cfg.gpg) as local:
+                                self.local_keys(local, trust_of(state, pins))
+                                self.converge(local, state, state, pins)
+                    except Fail as repair:
+                        log(f"error: local repair failed: {repair}")
+                        return EXIT_APPLY
+                    return failure.code
+        log("trust is up to date and the database signature is good")
+        return EXIT_OK
+
+    def status(self):
+        pins, min_serial, state = self.load()
+        keys = self.keyring.keys()
+        trusted = trust_of(state, pins)
+        repair = False
+        print(f"repository: {self.cfg.name}\nstatement serial: {state['serial']}"
+              f"\nminimum serial from pins: {min_serial}")
+        for fpr in sorted(trusted):
+            info = keys.get(fpr)
+            if info is None:
+                text, bad = "missing from pacman keyring", True
+            elif not usable(info):
+                text, bad = "expired or revoked", False
+            elif info["disabled"]:
+                text, bad = "disabled", True
+            elif not self.keyring.is_lsigned(fpr, keys):
+                text, bad = "NOT locally signed", True
+            else:
+                text, bad = "locally signed", False
+            repair |= bad
+            print(f"trusted {fpr}: {text}{' (pinned)' if fpr in pins else ''}")
+        targets = self.disable_targets(state, pins)
+        for fpr in sorted(targets | state["revoked"]):
+            kind = "revoked" if fpr in state["revoked"] else "retired"
+            enabled = fpr in targets and fpr in keys and not keys[fpr]["disabled"]
+            repair |= enabled
+            print(f"{kind} {fpr}: {'STILL ENABLED' if enabled else 'not enabled by this repository'}")
+        print("result: repair needed (run sync)" if repair else "result: consistent")
+        return EXIT_NEEDS_REPAIR if repair else EXIT_OK
+
+
+# --------------------------------------------------------------------------
+# Publisher side
+# --------------------------------------------------------------------------
+
+class Publisher:
+    def __init__(self, args):
+        self.args = args
+        self.gpg = args.gpg
+        self.dir = args.dir
+        self.name = args.name
+        self.base = [self.gpg] + (["--homedir", args.gnupghome] if args.gnupghome else [])
+
+    def path(self, rel):
+        return os.path.join(self.dir, rel)
+
+    def public_export(self, fprs):
+        if not fprs:
+            return b""
+        return run([*self.base, "--batch", "--no-armor", "--export", *sorted(fprs)]).stdout
+
+    def has_secret(self, fpr):
+        # Listing only; secret key material is never read or exported by this tool.
+        proc = run([*self.base, "--batch", "--with-colons", "--list-secret-keys", fpr])
+        return proc.returncode == 0 and any(
+            line.split(":")[9] == fpr for line in proc.stdout.decode("utf-8", "replace").split("\n")
+            if line.startswith("fpr:"))
+
+    def previous(self, pool):
+        raw = read_optional(self.path(f"{self.name}-keys.json"))
+        if raw is None:
+            if os.path.isdir(self.path(f"{self.name}-keys")) and os.listdir(self.path(f"{self.name}-keys")):
+                raise ConfigError("history exists but the current statement is missing; restore it first")
+            return None
+        sig = read_optional(self.path(f"{self.name}-keys.json.sig"))
+        st = parse_statement(raw, self.name)
+        # The publish directory is not trusted: carry nothing forward from an unauthentic file.
+        candidates = set(st["valid"]) | set(st["revoked"]) | set(pool.keys())
+        mine = {f for f in candidates if self.has_secret(f)} | set(self.args.previous_signer)
+        if sig is None or not mine or not trusted_signers(self.gpg, pool, mine, raw, sig):
+            raise Rejected("the previous statement is not signed by one of your keys "
+                           "(see --previous-signer)")
+        return st
+
+    def create(self, mode):
+        args = self.args
+        os.makedirs(self.dir, exist_ok=True)
+        lists = [args.sign_with, *args.revoke, *args.previous_signer,
+                 *(args.valid if mode == "new" else args.add + args.retire)]
+        if not all(FPR_RE.fullmatch(f) for f in lists):
+            raise ConfigError("keys must be given as full 40-hex upper-case fingerprints")
+        published = read_optional(self.path(f"{self.name}.gpg"))
+        with TempHome(self.gpg) as pool:
+            pool.import_data(published)
+            in_published = set(pool.keys())
+            pool.import_data(self.public_export({args.sign_with}))
+            prev = self.previous(pool)
+            revoked = set(prev["revoked"] if prev else []) | set(args.revoke)
+            if mode == "new":
+                valid = set(args.valid) or {args.sign_with}
+                if set(args.valid) & revoked:
+                    raise ConfigError("a revoked key cannot be listed as valid")
+            else:
+                if not prev:
+                    raise ConfigError("nothing to rotate: create the first statement with 'statement new'")
+                if set(args.add) & revoked:
+                    raise ConfigError("a revoked key cannot be added")
+                if not set(args.retire) <= set(prev["valid"]):
+                    raise ConfigError("--retire names a key that is not currently valid")
+                valid = (set(prev["valid"]) | set(args.add)) - set(args.retire)
+            valid -= revoked
+            if not valid:
+                raise ConfigError("refusing: this statement would revoke every key")
+            if args.sign_with in revoked:
+                raise ConfigError("the signing key is being revoked; sign with another trusted key")
+            if args.sign_with not in (prev["valid"] if prev else valid):
+                raise ConfigError("the signing key must be valid in the previous statement "
+                                  "(for the first statement: listed as valid, and pinned on clients)")
+            wanted = valid | revoked
+            pool.import_data(self.public_export(wanted | in_published))
+            keys = pool.keys()
+            for fpr in sorted(valid):
+                if fpr not in keys or not usable(keys[fpr]):
+                    raise ConfigError(f"no usable public key for {fpr}")
+            serial = prev["serial"] + 1 if prev else 1
+            now = dt.datetime.now(dt.timezone.utc).replace(microsecond=0)
+            expires = None
+            if args.expires_days is not None:
+                if args.expires_days <= 0:
+                    raise ConfigError("--expires-days must be positive")
+                expires = (now + dt.timedelta(days=args.expires_days)).strftime(TIME_FMT)
+            statement = {"type": STATEMENT_TYPE, "format": 1, "repository": self.name, "serial": serial,
+                         "issued": now.strftime(TIME_FMT), "expires": expires,
+                         "valid": sorted(valid), "revoked": sorted(revoked)}
+            raw = (json.dumps(statement, indent=2) + "\n").encode()
+            parse_statement(raw, self.name)
+            history = self.path(f"{self.name}-keys/{serial}.json")
+            if os.path.exists(history):
+                raise ConfigError(f"{history} already exists; serials are never reused")
+            with temp_files(raw) as (json_path,):
+                sig_path = json_path + ".sig"
+                # Not captured and not --batch, so that pinentry can ask for the passphrase.
+                proc = run([*self.base, "--no-armor", "--digest-algo", "SHA512", "--local-user",
+                            args.sign_with, "--output", sig_path, "--detach-sign", json_path],
+                           capture=False, timeout=600)
+                sig = read_optional(sig_path)
+            if proc.returncode != 0 or not sig:
+                raise ApplyError("gpg could not sign the statement")
+            if args.sign_with not in trusted_signers(self.gpg, pool, {args.sign_with}, raw, sig):
+                raise ApplyError("the new signature does not verify (expired or revoked signing key?)")
+            keyring = pool.export((wanted | in_published) & set(keys))
+        os.makedirs(os.path.dirname(history), exist_ok=True)
+        atomic_write(history + ".sig", sig)
+        atomic_write(history, raw)
+        atomic_write(self.path(f"{self.name}.gpg"), keyring)
+        atomic_write(self.path(f"{self.name}-trusted"), "".join(f"{f}:4:\n" for f in sorted(valid)).encode())
+        atomic_write(self.path(f"{self.name}-keys.json.sig"), sig)
+        atomic_write(self.path(f"{self.name}-keys.json"), raw)
+        print(f"statement serial {serial}\n  valid:   {' '.join(sorted(valid))}"
+              f"\n  revoked: {' '.join(sorted(revoked)) or '-'}\nupload from {self.dir}:\n"
+              f"  1. {self.name}.gpg, {self.name}-trusted, {self.name}-keys/\n"
+              f"  2. {self.name}.db and {self.name}.db.sig (signed by a key valid above)\n"
+              f"  3. {self.name}-keys.json.sig and {self.name}-keys.json")
+        return EXIT_OK
+
+
+# --------------------------------------------------------------------------
+# Command line
+# --------------------------------------------------------------------------
+
+OPTIONS = {  # option -> default (None: required where used)
+    "name": None, "url": None, "pins": None, "state_dir": "/var/lib/repo-keys",
+    "pacman_gpgdir": "/etc/pacman.d/gnupg", "populate_trusted": None,
+    "gpg": "gpg", "pacman_key": "pacman-key", "timeout": "20", "deadline": "120",
+}
+
+
+def build_parser():
+    common = argparse.ArgumentParser(add_help=False, argument_default=argparse.SUPPRESS)
+    common.add_argument("--config", help=f"INI file, section [repo-keys] (default {DEFAULT_CONFIG})")
+    for option in OPTIONS:
+        if option == "pins":
+            common.add_argument("--pins", action="append", help="pins file (repeatable)")
+        else:
+            common.add_argument("--" + option.replace("_", "-"))
+    common.add_argument("--test-allow-file-urls", action="store_true", help="TESTS ONLY: accept file:// URLs")
+    parser = argparse.ArgumentParser(prog="repo-keys", parents=[common], allow_abbrev=False)
+    sub = parser.add_subparsers(dest="command", required=True)
+    sub.add_parser("sync", parents=[common], help="update trust (root, before each system update)")
+    sub.add_parser("status", parents=[common], help="show trust, read only")
+    statement = sub.add_parser("statement", help="publisher: create key statements")
+    modes = statement.add_subparsers(dest="mode", required=True)
+    for mode in ("new", "rotate"):
+        p = modes.add_parser(mode, parents=[common], allow_abbrev=False)
+        p.add_argument("--dir", required=True, help="publish directory")
+        p.add_argument("--sign-with", required=True, metavar="FPR")
+        lists = ("--valid",) if mode == "new" else ("--add", "--retire")
+        for flag in (*lists, "--revoke", "--previous-signer"):
+            p.add_argument(flag, action="append", default=[], metavar="FPR")
+        p.add_argument("--expires-days", type=int)
+        p.add_argument("--gnupghome", default=None, help="your GnuPG home (default: gpg's default)")
+    return parser
+
+
+def settings(args):
+    path = getattr(args, "config", None)
+    ini = configparser.ConfigParser(interpolation=None)
+    try:
+        found = ini.read(path or DEFAULT_CONFIG)
+    except (configparser.Error, UnicodeError) as exc:
+        raise ConfigError(f"bad configuration file: {exc}") from None
+    if path and not found:
+        raise ConfigError(f"cannot read configuration file {path}")
+    section = dict(ini["repo-keys"]) if ini.has_section("repo-keys") else {}
+    for option, default in OPTIONS.items():
+        if not hasattr(args, option):
+            value = section.get(option, default)
+            if option == "pins" and value is not None:
+                value = value.split()
+            setattr(args, option, value)
+    if not args.name or not NAME_RE.fullmatch(args.name):
+        raise ConfigError("a valid repository name is required (--name)")
+    if args.pins is None:
+        args.pins = [f"/etc/repo-keys/{args.name}.pins", f"/usr/share/repo-keys/{args.name}.pins"]
+    if args.populate_trusted is None:
+        args.populate_trusted = f"/usr/share/pacman/keyrings/{args.name}-trusted"
+    args.allow_file = getattr(args, "test_allow_file_urls", False)
+    try:
+        args.timeout, args.deadline = float(args.timeout), float(args.deadline)
+        if not (0 < args.timeout < 3600 and 0 < args.deadline < 3600):
+            raise ValueError
+    except ValueError:
+        raise ConfigError("timeout and deadline must be positive numbers of seconds") from None
+    return args
+
+
+def _interrupted(signum, _frame):
+    raise KeyboardInterrupt(f"signal {signum}")
+
+
+def main(argv=None):
+    args = build_parser().parse_args(argv)
+    os.umask(0o022)
+    for signum in (signal.SIGTERM, signal.SIGHUP):
+        signal.signal(signum, _interrupted)  # so that rollback runs
+    try:
+        args = settings(args)
+        if args.command == "statement":
+            return Publisher(args).create(args.mode)
+        client = Client(args)
+        if args.command == "status":
+            return client.status()
+        if not args.url:
+            raise ConfigError("a base URL is required (--url)")
+        Fetcher(args.url, args.allow_file)  # reject a bad scheme before doing anything
+        return client.sync()
+    except Fail as exc:
+        log(f"error: {exc}")
+        return exc.code
+    except KeyboardInterrupt:
+        log("interrupted; no partial change kept")
+        return EXIT_INTERNAL
+    except Exception as exc:  # last resort; transactions have already rolled back
+        log(f"internal error: {type(exc).__name__}: {exc}")
+        return EXIT_INTERNAL
+
+
+if __name__ == "__main__":
+    sys.exit(main())
