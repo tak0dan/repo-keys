@@ -562,6 +562,10 @@ def apply_statement(state, pins, st, raw, signers):
     return new
 
 
+def history_name(repository, serial):
+    return f"{repository}-keys-{serial}.json"
+
+
 def evaluate_statement(cfg, fetcher, pool, state, pins, min_serial):
     """Return the new state according to the published statement (possibly unchanged)."""
     try:
@@ -592,14 +596,15 @@ def evaluate_statement(cfg, fetcher, pool, state, pins, min_serial):
         if signers:
             return apply_statement(current, pins, latest, raw, signers)
         # Not signed by a key trusted yet: follow one step of the published history.
+        # The history files are flat names: release assets (GitHub and others) cannot hold directories.
         while True:
             if number >= latest["serial"] or steps >= MAX_CHAIN:
                 raise Rejected("statement is not signed by a trusted, unexpired, unrevoked key "
                                "and the published history does not lead to one")
             steps += 1
             try:
-                step_raw = fetcher.get(f"{cfg.name}-keys/{number}.json", LIMIT_TEXT)
-                step_sig = fetcher.get(f"{cfg.name}-keys/{number}.json.sig", LIMIT_SIG)
+                step_raw = fetcher.get(history_name(cfg.name, number), LIMIT_TEXT)
+                step_sig = fetcher.get(history_name(cfg.name, number) + ".sig", LIMIT_SIG)
                 break
             except NotFound:
                 number += 1
@@ -758,6 +763,24 @@ class Client:
         log("trust is up to date and the database signature is good")
         return EXIT_OK
 
+    def verify(self, data_path, sig_path):
+        """Exit 0 only if sig_path is a good signature on data_path by keys trusted now. Offline, read only."""
+        pins, _, state = self.load()
+        trusted = trust_of(state, pins)
+        try:
+            with open(data_path, "rb") as fh:
+                data = fh.read()
+            with open(sig_path, "rb") as fh:
+                sig = fh.read(LIMIT_SIG + 1)
+        except OSError as exc:
+            raise ConfigError(f"cannot read the file to verify: {exc}") from None
+        with TempHome(self.cfg.gpg) as pool:
+            self.local_keys(pool, trusted)
+            blocks, fatal = verify_with(self.cfg.gpg, pool, trusted, data, sig)
+        if len(sig) > LIMIT_SIG or not all_signatures_trusted(blocks, fatal, trusted):
+            raise BadDb(f"{sig_path}: not a good signature by a trusted key")
+        return EXIT_OK
+
     def status(self):
         pins, min_serial, state = self.load()
         keys = self.keyring.keys()
@@ -819,7 +842,8 @@ class Publisher:
     def previous(self, pool):
         raw = read_optional(self.path(f"{self.name}-keys.json"))
         if raw is None:
-            if os.path.isdir(self.path(f"{self.name}-keys")) and os.listdir(self.path(f"{self.name}-keys")):
+            history = re.compile(re.escape(self.name) + r"-keys-[0-9]+\.json")
+            if os.path.isdir(self.dir) and any(history.fullmatch(f) for f in os.listdir(self.dir)):
                 raise ConfigError("history exists but the current statement is missing; restore it first")
             return None
         sig = read_optional(self.path(f"{self.name}-keys.json.sig"))
@@ -884,7 +908,7 @@ class Publisher:
                          "valid": sorted(valid), "revoked": sorted(revoked)}
             raw = (json.dumps(statement, indent=2) + "\n").encode()
             parse_statement(raw, self.name)
-            history = self.path(f"{self.name}-keys/{serial}.json")
+            history = self.path(history_name(self.name, serial))
             if os.path.exists(history):
                 raise ConfigError(f"{history} already exists; serials are never reused")
             with temp_files(raw) as (json_path,):
@@ -899,7 +923,6 @@ class Publisher:
             if args.sign_with not in trusted_signers(self.gpg, pool, {args.sign_with}, raw, sig):
                 raise ApplyError("the new signature does not verify (expired or revoked signing key?)")
             keyring = pool.export((wanted | in_published) & set(keys))
-        os.makedirs(os.path.dirname(history), exist_ok=True)
         atomic_write(history + ".sig", sig)
         atomic_write(history, raw)
         atomic_write(self.path(f"{self.name}.gpg"), keyring)
@@ -908,7 +931,7 @@ class Publisher:
         atomic_write(self.path(f"{self.name}-keys.json"), raw)
         print(f"statement serial {serial}\n  valid:   {' '.join(sorted(valid))}"
               f"\n  revoked: {' '.join(sorted(revoked)) or '-'}\nupload from {self.dir}:\n"
-              f"  1. {self.name}.gpg, {self.name}-trusted, {self.name}-keys/\n"
+              f"  1. {self.name}.gpg, {self.name}-trusted, {self.name}-keys-*.json*\n"
               f"  2. {self.name}.db and {self.name}.db.sig (signed by a key valid above)\n"
               f"  3. {self.name}-keys.json.sig and {self.name}-keys.json")
         return EXIT_OK
@@ -938,6 +961,9 @@ def build_parser():
     sub = parser.add_subparsers(dest="command", required=True)
     sub.add_parser("sync", parents=[common], help="update trust (root, before each system update)")
     sub.add_parser("status", parents=[common], help="show trust, read only")
+    check = sub.add_parser("verify", parents=[common], help="check a detached signature against the trusted keys, read only")
+    check.add_argument("file")
+    check.add_argument("signature")
     statement = sub.add_parser("statement", help="publisher: create key statements")
     modes = statement.add_subparsers(dest="mode", required=True)
     for mode in ("new", "rotate"):
@@ -1000,6 +1026,8 @@ def main(argv=None):
         client = Client(args)
         if args.command == "status":
             return client.status()
+        if args.command == "verify":
+            return client.verify(args.file, args.signature)
         if not args.url:
             raise ConfigError("a base URL is required (--url)")
         Fetcher(args.url, args.allow_file)  # reject a bad scheme before doing anything

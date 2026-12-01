@@ -126,7 +126,7 @@ class Base(unittest.TestCase):
     def forge(self, signer, serial, valid, revoked=(), /, history=True, **over):
         """Hand-made statement, bypassing the publisher's safety rules."""
         raw = json.dumps(self.doc(serial, valid, revoked, **over)).encode()
-        names = [NAME + "-keys.json"] + ([f"{NAME}-keys/{serial}.json"] if history else [])
+        names = [NAME + "-keys.json"] + ([f"{NAME}-keys-{serial}.json"] if history else [])
         for rel in names:
             write(self.path(rel), raw)
             self.sign(self.path(rel), *([signer] if isinstance(signer, str) else signer))
@@ -313,12 +313,12 @@ class Rotation(Base):
 
     def test_missing_history_step_breaks_chain(self):
         self._three_rotations()
-        os.unlink(self.path(NAME + "-keys/4.json"))
+        os.unlink(self.path(NAME + "-keys-4.json"))
         self.assert_refused()
 
     def test_forged_history_step(self):
         self._three_rotations()
-        rel = self.path(f"{NAME}-keys/4.json")
+        rel = self.path(f"{NAME}-keys-4.json")
         write(rel, json.dumps(self.doc(4, ["K2", "EVIL"])))
         self.sign(rel, "EVIL")
         self.keyring("K1", "K2", "K3", "K4", "EVIL")
@@ -327,7 +327,7 @@ class Rotation(Base):
     def test_history_with_wrong_serial(self):
         self._three_rotations()
         for suffix in ("", ".sig"):
-            shutil.copy(self.path(f"{NAME}-keys/1.json{suffix}"), self.path(f"{NAME}-keys/2.json{suffix}"))
+            shutil.copy(self.path(f"{NAME}-keys-1.json{suffix}"), self.path(f"{NAME}-keys-2.json{suffix}"))
         self.assert_refused()
 
     def test_huge_serial_from_stranger(self):
@@ -669,7 +669,7 @@ class Publisher(Base):
     def test_files_and_serials(self):
         self.publish("new", "K1", "--expires-days", "30")
         self.publish("rotate", "K1", "--add", "K2")
-        for rel in ("-keys.json", "-keys.json.sig", "-keys/1.json", "-keys/1.json.sig", "-keys/2.json"):
+        for rel in ("-keys.json", "-keys.json.sig", "-keys-1.json", "-keys-1.json.sig", "-keys-2.json"):
             self.assertTrue(os.path.exists(self.path(NAME + rel)), rel)
         self.assertEqual(json.loads(read(self.path(NAME + "-keys.json")))["serial"], 2)
         self.assertNotIn(b"PRIVATE", read(self.path(NAME + ".gpg")))
@@ -699,6 +699,49 @@ class Publisher(Base):
             self.publish("rotate", "K1", "--add", "K2", expect=REJECTED)
         finally:
             kill_agent(home)
+
+
+class Verify(Base):
+    """`verify FILE SIG`: other signed downloads (tool releases) follow the same trust as the repository."""
+
+    def check(self, *signers, tamper=False):
+        data = os.path.join(self.tmp, "blob")
+        write(data, b"payload")
+        self.sign(data, *signers)
+        if tamper:
+            write(data, b"payload!")
+        return self.tool("verify", *self.common(), data, data + ".sig")
+
+    def local_material(self, *labels):
+        write(self.populate[:-len("-trusted")] + ".gpg", gpg(KEYS, "--export", *(FPR[l] for l in labels)))
+
+    def test_pinned_key_offline_without_sync(self):
+        self.local_material("K1")
+        shutil.rmtree(self.repo)
+        self.assertEqual(self.check("K1"), OK, self.output)
+        self.assertIsNone(self.state())
+
+    def test_untrusted_extra_and_tampered(self):
+        self.local_material("K1", "EVIL")
+        self.assertEqual(self.check("EVIL"), BAD_DB, self.output)
+        self.assertEqual(self.check("K1", "EVIL"), BAD_DB, self.output)
+        self.assertEqual(self.check("K1", tamper=True), BAD_DB, self.output)
+
+    def test_follows_rotation_and_revocation(self):
+        self.baseline()
+        self.publish("rotate", "K1", "--add", "K2")
+        self.db("K2")
+        self.sync()
+        self.assertEqual(self.check("K2"), OK, self.output)
+        self.publish("rotate", "K2", "--revoke", "K1")
+        self.sync()
+        self.assertEqual(self.check("K1"), BAD_DB, self.output)
+
+    def test_damaged_state_is_not_replaced_by_pins(self):
+        self.baseline()
+        self.local_material("K1")
+        write(os.path.join(self.state_dir, NAME, "state.json"), b"{")
+        self.assertEqual(self.check("K1"), CONFIG, self.output)
 
 
 if __name__ == "__main__":
