@@ -275,7 +275,11 @@ class FirstRun(Base):
     def test_attacker_replaces_everything_before_first_sync(self):
         self.keyring("EVIL")
         self.repo("EVIL")
-        self.unchanged(BAD_DB)
+        ring = self.ring()
+        self.sync(BAD_DB)
+        self.assertEqual(self.ring(), ring, self.output)
+        self.assertFalse(self.has("EVIL"))
+        self.assertIn(self.serial(), (None, 0))  # no statement was accepted
         self.assertNotEqual(self.refresh().returncode, 0)
 
     def test_second_run_changes_nothing(self):
