@@ -1,5 +1,7 @@
 # repo-keys
 
+Current version: 1.0.0.
+
 Rotates the signing keys of a custom pacman repository. A key is trusted only if its full fingerprint is in a local pins
 file, or a key statement signed by an already trusted key introduces it. Nothing downloaded is trusted by itself.
 
@@ -41,3 +43,7 @@ pacman itself must never see a database signed by a key clients cannot yet learn
 
 `tests/run.sh` (throw-away keys, stand-in pacman-key) and `tests/container/run.sh` (real pacman and pacman-key in a
 disposable container without network).
+
+## Licence
+
+Code: GPL-3.0-or-later, see [LICENSE](LICENSE).
